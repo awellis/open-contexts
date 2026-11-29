@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import OpenContextsCore
+import OSLog
 import Sparkle
 import SwiftUI
 
@@ -11,6 +12,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let groupStore = GroupStore()
     private let shortcuts = ShortcutController()
     private let settings = AppSettings()
+    private let switcherTrace: Logger? = CommandLine.arguments.contains("--trace-switcher-presentation")
+        ? Logger(subsystem: "OpenContexts", category: "switcher-presentation") : nil
     private let updaterController = SPUStandardUpdaterController(
         startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil
     )
@@ -339,8 +342,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 : 0
             updateSwitchers(resetHover: true)
         case .commit:
+            switcherTrace?.notice("Shortcut committed")
             finishSwitcher(activating: selectedWindowID)
         case .cancel:
+            switcherTrace?.notice("Shortcut cancelled")
             finishSwitcher(activating: nil)
         }
     }
@@ -354,6 +359,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.currentAppOnly = currentAppOnly
         currentAppPID = currentAppOnly ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
         let windows = switcherWindows(currentAppOnly: currentAppOnly)
+        switcherTrace?.notice("""
+            Shortcut began: currentAppOnly=\(currentAppOnly) search=\(searchSession) eligibleWindows=\(windows.count)
+            """)
         guard !windows.isEmpty else { finishSwitcher(activating: nil); return }
         switchingGroupID = settings.switcherGroupsEnabled && settings.startsInGroupMode
             ? windowService.focusedWindowID.flatMap { switchingGroupIDs[$0] }
@@ -410,6 +418,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let selectedID = selectedWindowID
         let windows = switcherWindows(currentAppOnly: currentAppOnly)
         guard !windows.isEmpty else {
+            switcherTrace?.notice("Refresh found no eligible windows; closing switcher")
             finishSwitcher(activating: nil)
             return
         }
@@ -463,16 +472,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func updateSwitchers(resetHover: Bool = false) {
         let scope = switcherGroupScope()
         let targets = switcherTargetDisplayIDs()
+        if let switcherTrace, targets.isDisjoint(with: switchers.keys) {
+            switcherTrace.notice("No switcher panel for intended display: targets=\(targets.count) panels=\(self.switchers.count)")
+        }
         for (id, panel) in switchers {
             guard targets.contains(id) else { panel.hideSwitcher(); continue }
-            let isPresented = panel.isVisible
+            let isPresented = panel.isVisible && panel.isOnActiveSpace
             panel.update(results: switchingResults, selectedIndex: selectedIndex, resetHover: resetHover || !isPresented,
                          groupBySpace: settings.showWindowsFromAllDesktops
                              && settings.allDesktopsWindowOrder == .groupedByDesktop,
                          query: searchQuery, totalWindowCount: switchingWindowCount, language: settings.language,
                          searchFocused: isSearchSession, scope: scope)
-            if !isPresented { panel.present() }
+            if !isPresented {
+                tracePresentation("before order front", panel: panel, displayID: id)
+                panel.present()
+                tracePresentation("after order front", panel: panel, displayID: id)
+                if switcherTrace != nil {
+                    // AppKit may update occlusion after returning to the run loop.
+                    DispatchQueue.main.async { [weak self, weak panel] in
+                        guard let panel else { return }
+                        self?.tracePresentation("next main-queue turn", panel: panel, displayID: id)
+                    }
+                }
+            } else {
+                tracePresentation("skipped order front: already visible on active Space", panel: panel, displayID: id)
+            }
         }
+    }
+
+    private func tracePresentation(_ phase: String, panel: SwitcherPanel, displayID: CGDirectDisplayID) {
+        switcherTrace?.notice("""
+            \(phase, privacy: .public): display=\(displayID) panel=\(panel.windowNumber) visible=\(panel.isVisible) \
+            onActiveSpace=\(panel.isOnActiveSpace) unoccluded=\(panel.occlusionState.contains(.visible))
+            """)
     }
 
     private func showSwitchers() {
@@ -496,6 +528,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func finishSwitcher(activating id: String?) {
+        if currentAppOnly != nil {
+            switcherTrace?.notice("Closing switcher: activatingSelection=\(id != nil)")
+        }
         stopSearchDismissal()
         windowService.cancelPresentationRefresh()
         isSearchSession = false

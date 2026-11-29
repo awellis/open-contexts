@@ -1199,7 +1199,8 @@ final class SwitcherPanel: NSPanel {
                    backing: .buffered, defer: false)
 
         level = .popUpMenu
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        // This is an overlay for other apps, not a stationary desktop window.
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
