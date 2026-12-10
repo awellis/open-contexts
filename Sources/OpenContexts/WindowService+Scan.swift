@@ -77,8 +77,9 @@ extension WindowService {
                    !appWindows.contains(where: { CFEqual($0, window) }) { appWindows.append(window) }
             }
             for window in previous where window.info.processID == application.processID {
+                // Desktop membership is incomplete for a moment after wake; a window the server still lists stays.
                 guard let id = window.windowID,
-                      topology?.membership[id] != nil,
+                      topology.map({ $0.membership[id] != nil || $0.liveWindowIDs.contains(id) }) ?? true,
                       !appWindows.contains(where: { CFEqual($0, window.element) }) else { continue }
                 appWindows.append(window.element)
             }
@@ -216,7 +217,7 @@ extension WindowService {
                         title: title,
                         documentURL: document,
                         processID: application.processID,
-                        space: topology?.space(for: windowID)
+                        space: topology?.space(for: windowID) ?? existing?.info.space
                     ),
                     windowID: windowID
                 ))

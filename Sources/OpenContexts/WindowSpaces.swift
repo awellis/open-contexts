@@ -1,9 +1,12 @@
 import AppKit
 import ApplicationServices
 import Darwin
+import OSLog
 import OpenContextsCore
 
 enum WindowSpaces {
+    static let logger = Logger(subsystem: "OpenContexts", category: "discovery")
+
     struct DiscoveryState: @unchecked Sendable {
         var cursor: UInt64 = 0
         var unresolved: Set<CGWindowID> = []
@@ -33,6 +36,8 @@ enum WindowSpaces {
         let spaces: [WindowSpace]
         let membership: [CGWindowID: [WindowSpace]]
         let owners: [CGWindowID: pid_t]
+        /// Every normal-layer window the window server still lists, even when desktop membership is incomplete.
+        var liveWindowIDs: Set<CGWindowID> = []
 
         func space(for windowID: CGWindowID?) -> WindowSpace? {
             guard let windowID, let spaces = membership[windowID] else { return nil }
@@ -99,15 +104,17 @@ enum WindowSpaces {
         }
         guard !spaces.isEmpty else { return nil }
         var owners: [CGWindowID: pid_t] = [:]
+        var live: Set<CGWindowID> = []
         let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         for window in windows where (window[kCGWindowLayer as String] as? Int) == 0 {
-            guard let id = window[kCGWindowNumber as String] as? NSNumber,
-                  let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+            guard let id = window[kCGWindowNumber as String] as? NSNumber else { continue }
+            live.insert(id.uint32Value)
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t,
                   membership[id.uint32Value] != nil else { continue }
             owners[id.uint32Value] = pid
         }
-        return Snapshot(spaces: spaces, membership: membership, owners: owners)
+        return Snapshot(spaces: spaces, membership: membership, owners: owners, liveWindowIDs: live)
     }
 
     /// Give untried targets priority, then try the most overdue app. One bounded batch per tick.
@@ -146,6 +153,9 @@ enum WindowSpaces {
         _ = discoverWindows(pid: pid, targets: targets, state: &state)
         let found = state.windows.count > before
         state.retry.attempted(at: now, madeProgress: found, hasNewTargets: newTargets)
+        let (added, unresolved, cursor) = (state.windows.count - before, state.unresolved.count, state.cursor)
+        let retryIn = state.retry.nextAttempt - now
+        logger.info("Discovery pid=\(pid) targets=\(targets.count) found=\(added) unresolved=\(unresolved) cursor=\(cursor) retryIn=\(retryIn, format: .fixed(precision: 0))s")
     }
 
     static func discoverWindows(pid: pid_t, targets: Set<CGWindowID>, state: inout DiscoveryState) -> [AXUIElement] {

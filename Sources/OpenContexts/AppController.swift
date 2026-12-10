@@ -41,9 +41,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var searchDismissMonitors: [Any] = []
     private var searchDismissObserver: NSObjectProtocol?
     private var searchSessionID: UUID?
+    /// Keeps App Nap from throttling the event tap and Space-change handling while the app has no visible windows.
+    private var responsivenessActivity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        responsivenessActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Respond to window switcher shortcuts"
+        )
         configureMenuBar()
         configureShortcuts()
         observeState()

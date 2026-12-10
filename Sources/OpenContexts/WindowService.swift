@@ -44,7 +44,7 @@ final class WindowService: ObservableObject {
     }
 
     struct ScanResult: @unchecked Sendable {
-        let windows: [TrackedWindow]
+        var windows: [TrackedWindow]
         let focusedID: String?
         let fullscreenScreenIDs: Set<UInt32>
         let activeAppIDs: Set<String>
@@ -94,6 +94,10 @@ final class WindowService: ObservableObject {
     private var discoveries: [pid_t: WindowSpaces.DiscoveryState] = [:]
     private var discoveryTask: Task<Void, Never>?
     private var spaceSnapshot: WindowSpaces.Snapshot?
+    private var spaceRevision = 0
+    private var wakeRescanTask: Task<Void, Never>?
+    /// While the displays sleep, Accessibility and the window server report no windows; scanning then would drop them all.
+    private var screensAsleep = false
     private var lastBadgeScanAt = -Double.infinity
     private var badgeState = DockBadgeState()
     private let scanQueue = DispatchQueue(label: "OpenContexts.WindowScan", qos: .userInitiated)
@@ -122,6 +126,12 @@ final class WindowService: ObservableObject {
         let focusTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.timer != nil else { return }
+                // Self-heal if the screens-wake notification never arrives.
+                if self.screensAsleep, CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
+                    self.screensAsleep = false
+                    self.restampSpaces()
+                    self.refresh()
+                }
                 self.refreshBadges()
                 if !self.hasAccessibility {
                     if AXIsProcessTrusted() { self.refresh() }
@@ -144,6 +154,8 @@ final class WindowService: ObservableObject {
         focusTimer = nil
         discoveryTask?.cancel()
         discoveryTask = nil
+        wakeRescanTask?.cancel()
+        wakeRescanTask = nil
         cancelPresentationRefresh()
         fullScanPending = false
         pendingPIDs.removeAll()
@@ -164,7 +176,8 @@ final class WindowService: ObservableObject {
         let names: [Notification.Name] = [NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
             NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
-            NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didWakeNotification]
+            NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification]
         workspaceObservers = names.map { name in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
                 let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
@@ -173,11 +186,23 @@ final class WindowService: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.timer != nil else { return }
                     switch name {
+                    case NSWorkspace.screensDidSleepNotification:
+                        self.screensAsleep = true
+                        self.wakeRescanTask?.cancel()
+                        self.wakeRescanTask = nil
+                    case NSWorkspace.screensDidWakeNotification:
+                        self.screensAsleep = false
+                        self.restampSpaces()
+                        self.refresh()
+                        self.scheduleWakeRescan()
                     case NSWorkspace.didActivateApplicationNotification:
                         self.foregroundObserver.watch(self.hasAccessibility ? self.foregroundPID : nil)
                         self.refreshFocus()
                     case NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didWakeNotification:
+                        // The AX scan can take seconds; until then every window would keep its old desktop.
+                        self.restampSpaces()
                         self.refresh()
+                        if name == NSWorkspace.didWakeNotification { self.scheduleWakeRescan() }
                     default:
                         if let pid, regularApp || self.tracked.contains(where: { $0.info.processID == pid }) {
                             self.refreshApplication(pid)
@@ -272,7 +297,8 @@ final class WindowService: ObservableObject {
     }
 
     private func drainScans() {
-        guard !scanInFlight, fullScanPending || !pendingPIDs.isEmpty else { return }
+        // Pending work stays queued until the displays wake.
+        guard !screensAsleep, !scanInFlight, fullScanPending || !pendingPIDs.isEmpty else { return }
         let selectedPIDs = fullScanPending ? nil : pendingPIDs
         fullScanPending = false
         pendingPIDs.removeAll()
@@ -298,6 +324,7 @@ final class WindowService: ObservableObject {
         let allSpaces = includeAllSpaces
         let discoveryState = discoveries
         let focusRevision = focusRevision
+        let spaceRevision = spaceRevision
         let wasRunning = timer != nil
         scanInFlight = true
         scanQueue.async { [weak self] in
@@ -308,9 +335,21 @@ final class WindowService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if wasRunning && self.timer == nil { self.scanInFlight = false; return }
+                if self.screensAsleep {
+                    // The displays went to sleep mid-scan, so this result may be missing every window.
+                    self.scanInFlight = false
+                    self.fullScanPending = true
+                    return
+                }
                 // A foreground notification can arrive while inventory is being read.
                 let focusIsCurrent = self.foregroundPID == frontmostPID && self.focusRevision == focusRevision
                 let currentFocus = focusIsCurrent ? result.focusedID : self.externalFocusedID
+                var result = result
+                // The scan read desktops before a Space change; do not publish its stale current-desktop flags.
+                if self.spaceRevision != spaceRevision, let snapshot = WindowSpaces.query() {
+                    result.windows = Self.restamp(result.windows, with: snapshot)
+                    result.spaceSnapshot = snapshot
+                }
                 self.apply(result, focusedID: currentFocus)
             }
         }
@@ -372,6 +411,54 @@ final class WindowService: ObservableObject {
         return false
     }
 
+    /// Displays and desktops are still being rebuilt right after wake, so scan once more when they have settled.
+    private func scheduleWakeRescan() {
+        wakeRescanTask?.cancel()
+        wakeRescanTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, self.timer != nil else { return }
+            self.wakeRescanTask = nil
+            self.restampSpaces()
+            self.refresh()
+        }
+    }
+
+    /// Re-reads desktop membership from the window server only (no Accessibility calls), so it is safe on the main thread.
+    private func restampSpaces() {
+        spaceRevision &+= 1
+        guard !screensAsleep, hasAccessibility, let snapshot = WindowSpaces.query() else { return }
+        spaceSnapshot = snapshot
+        tracked = Self.restamp(tracked, with: snapshot)
+        publishWindows()
+    }
+
+    nonisolated static func restamp(_ windows: [TrackedWindow], with snapshot: WindowSpaces.Snapshot) -> [TrackedWindow] {
+        windows.map { window in
+            var window = window
+            let previous = window.info.space
+            window.info.space = snapshot.space(for: window.windowID)
+                ?? previous.flatMap { old in snapshot.spaces.first { $0.id == old.id } }
+                ?? previous
+            return window
+        }
+    }
+
+    static func restampSelfCheck() -> Bool {
+        let old = WindowSpace(id: 1, index: 1, isCurrent: true)
+        let fullscreen = WindowSpace(id: 2, index: 2, isCurrent: true, isFullscreen: true)
+        let snapshot = WindowSpaces.Snapshot(
+            spaces: [WindowSpace(id: 1, index: 1, isCurrent: false), fullscreen],
+            membership: [10: [fullscreen]], owners: [10: 1])
+        func window(_ id: String, _ windowID: CGWindowID?, _ space: WindowSpace?) -> TrackedWindow {
+            TrackedWindow(id: id, element: AXUIElementCreateApplication(0),
+                          info: WindowInfo(id: id, appID: id, appName: id, title: id, processID: 1, space: space),
+                          windowID: windowID)
+        }
+        let result = restamp([window("moved", 10, old), window("unlisted", 11, old), window("unknown", nil, nil)],
+                             with: snapshot).map(\.info.space)
+        return result == [fullscreen, WindowSpace(id: 1, index: 1, isCurrent: false), nil]
+    }
+
     private func apply(_ result: ScanResult) {
         apply(result, focusedID: result.focusedID)
     }
@@ -393,6 +480,11 @@ final class WindowService: ObservableObject {
         }
 
         let byID = Dictionary(uniqueKeysWithValues: result.windows.map { ($0.id, $0) })
+        let dropped = tracked.filter { byID[$0.id] == nil }.count
+        if dropped >= 3 {
+            let snapshot = result.spaceSnapshot
+            logger.notice("Scan dropped \(dropped) of \(self.tracked.count) windows; spaces=\(snapshot?.spaces.count ?? -1) membership=\(snapshot?.membership.count ?? -1) live=\(snapshot?.liveWindowIDs.count ?? -1)")
+        }
         tracked = orderedIDs.compactMap { byID[$0] }
         if trackSidebar {
             if fullscreenScreenIDs != result.fullscreenScreenIDs { fullscreenScreenIDs = result.fullscreenScreenIDs }
