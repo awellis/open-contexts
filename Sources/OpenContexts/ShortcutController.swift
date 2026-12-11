@@ -1,6 +1,7 @@
 @preconcurrency import ApplicationServices
 import AppKit
 import Combine
+import OSLog
 
 struct KeyboardShortcut: Codable, Equatable {
     static let modifierMask: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate]
@@ -156,6 +157,7 @@ final class ShortcutController: ObservableObject {
     private var groupModeShortcut: KeyboardShortcut?
     private var switcherGroupsEnabled = true
 
+    private static let logger = Logger(subsystem: "OpenContexts", category: "shortcuts")
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -278,6 +280,7 @@ final class ShortcutController: ObservableObject {
 
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            Self.logger.notice("Event tap disabled by \(type == .tapDisabledByTimeout ? "timeout" : "user input", privacy: .public); re-enabling")
             if let action = state.finish(commit: false) { emit(action, deferred: true) }
             emit(.dismissSidebar, deferred: true)
             if AXIsProcessTrusted(), let eventTap {

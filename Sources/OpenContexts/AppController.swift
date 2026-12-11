@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import OpenContextsCore
+import OSLog
 import Sparkle
 import SwiftUI
 
@@ -11,12 +12,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let groupStore = GroupStore()
     private let shortcuts = ShortcutController()
     private let settings = AppSettings()
+    private let switcherTrace: Logger? = CommandLine.arguments.contains("--trace-switcher-presentation")
+        ? Logger(subsystem: "OpenContexts", category: "switcher-presentation") : nil
     private let updaterController = SPUStandardUpdaterController(
         startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil
     )
 
     private var sidebars: [CGDirectDisplayID: SidebarPanel] = [:]
     private var switchers: [CGDirectDisplayID: SwitcherPanel] = [:]
+    private let switcherIconCache = SwitcherIconCache()
     private var cancellables: Set<AnyCancellable> = []
     private var settingsWindow: NSWindow?
     private var statusItem: NSStatusItem?
@@ -37,14 +41,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var searchDismissMonitors: [Any] = []
     private var searchDismissObserver: NSObjectProtocol?
     private var searchSessionID: UUID?
+    /// Keeps App Nap from throttling the event tap and Space-change handling while the app has no visible windows.
+    private var responsivenessActivity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        responsivenessActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Respond to window switcher shortcuts"
+        )
         configureMenuBar()
         configureShortcuts()
         observeState()
         rebuildPanels()
         windowService.setIncludeAllSpaces(settings.showWindowsFromAllDesktops)
+        updateSidebarTracking()
         windowService.start()
         if !windowService.hasAccessibility { showSettings() }
     }
@@ -63,7 +74,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             groupMode: settings.groupModeShortcut,
                             switcherGroupsEnabled: settings.switcherGroupsEnabled)
         shortcuts.canBegin = { [weak self] currentAppOnly in
-            self?.availableWindows(currentAppOnly: currentAppOnly).isEmpty == false
+            guard let self else { return false }
+            if !self.availableWindows(currentAppOnly: currentAppOnly).isEmpty { return true }
+            // The event-tap callback must not wait for any Accessibility reads.
+            DispatchQueue.main.async { [weak self] in self?.windowService.refreshForPresentation() }
+            return false
         }
         shortcuts.onAction = { [weak self] action in self?.handle(action) }
         shortcuts.canDismissSidebar = { [weak self] in
@@ -74,6 +89,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func observeState() {
         windowService.$windows.sink { [weak self] windows in
             guard let self else { return }
+            self.switcherIconCache.retainIcons(for: windows)
             if self.windowService.hasCompletedInitialScan && !self.didRestoreGroups {
                 self.didRestoreGroups = true
                 self.groupStore.reconcile(windows)
@@ -114,6 +130,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settings.objectWillChange.sink { [weak self] _ in
             let previousSwitcherDisplayMode = self?.settings.switcherDisplayMode
             DispatchQueue.main.async {
+                self?.applyAppearance()
                 self?.updateSidebars()
                 self?.configureMenuBar()
                 if let self {
@@ -128,6 +145,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                              switcherGroupsEnabled: self.settings.switcherGroupsEnabled)
                     self.windowService.setIncludeAllSpaces(self.settings.showWindowsFromAllDesktops)
                     if self.settings.sidebarShortcut == nil { self.dismissSidebar() }
+                    self.updateSidebarTracking()
                     self.settingsWindow?.title = L10n.text("OpenContexts Settings", language: self.settings.language)
                     if self.currentAppOnly != nil { self.refreshVisibleSwitcher() }
                 }
@@ -166,17 +184,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 onDeleteGroup: { [weak self] in self?.groupStore.deleteGroup(id: $0) }
             )
             switchers[id] = SwitcherPanel(
-                screen: screen,
+                screen: screen, iconCache: switcherIconCache,
                 onActivate: { [weak self] id in self?.finishSwitcher(activating: id) },
                 onSelect: { [weak self] id in self?.selectSwitcherWindow(id: id) },
                 onSelectGroup: { [weak self] id in self?.changeSwitcherGroup(to: id) },
                 onToggleGroups: { [weak self] in self?.toggleSwitcherGroups() }
             )
         }
+        applyAppearance()
         updateSidebars()
         if currentAppOnly != nil {
             showSwitchers()
         }
+    }
+
+    private func applyAppearance() {
+        let appearance = settings.appearance.nsAppearance
+        sidebars.values.forEach { $0.appearance = appearance }
+        switchers.values.forEach { $0.appearance = appearance }
+        settingsWindow?.appearance = appearance
     }
 
     private func updateSidebars() {
@@ -235,8 +261,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             windows.filter { switchingGroupIDs[$0.id] == groupID }
         } ?? windows
         switchingWindowCount = scopedWindows.count
-        switchingResults = WindowSwitcher.filter(scopedWindows, query: searchQuery,
-                                                 allSpaces: settings.showWindowsFromAllDesktops)
+        switchingResults = WindowSwitcher.filter(
+            scopedWindows,
+            query: searchQuery,
+            allSpaces: settings.showWindowsFromAllDesktops,
+            order: settings.allDesktopsWindowOrder
+        )
     }
 
     private var availableSwitcherGroupIDs: [String] {
@@ -274,6 +304,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let expanded = !panel.isShortcutExpanded
             dismissSidebar()
             panel.setShortcutExpanded(expanded)
+            updateSidebarTracking()
         case .dismissSidebar:
             dismissSidebar()
         case .beginSearch:
@@ -284,7 +315,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard !switchingResults.isEmpty else { return }
             selectedIndex = (selectedIndex + amount % switchingResults.count + switchingResults.count)
                 % switchingResults.count
-            updateSwitchers(resetHover: true)
+            updateSwitcherSelection(resetHover: true)
         case let .groupArrow(direction, shifted):
             if let switchingGroupID {
                 if shifted {
@@ -317,8 +348,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 : 0
             updateSwitchers(resetHover: true)
         case .commit:
+            switcherTrace?.notice("Shortcut committed")
             finishSwitcher(activating: selectedWindowID)
         case .cancel:
+            switcherTrace?.notice("Shortcut cancelled")
             finishSwitcher(activating: nil)
         }
     }
@@ -332,6 +365,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.currentAppOnly = currentAppOnly
         currentAppPID = currentAppOnly ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
         let windows = switcherWindows(currentAppOnly: currentAppOnly)
+        switcherTrace?.notice("""
+            Shortcut began: currentAppOnly=\(currentAppOnly) search=\(searchSession) eligibleWindows=\(windows.count)
+            """)
         guard !windows.isEmpty else { finishSwitcher(activating: nil); return }
         switchingGroupID = settings.switcherGroupsEnabled && settings.startsInGroupMode
             ? windowService.focusedWindowID.flatMap { switchingGroupIDs[$0] }
@@ -345,6 +381,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isSearchSession = searchSession
         if searchSession { startSearchDismissal() }
         showSwitchers()
+        windowService.refreshForPresentation()
     }
 
     private func startSearchDismissal() {
@@ -387,6 +424,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let selectedID = selectedWindowID
         let windows = switcherWindows(currentAppOnly: currentAppOnly)
         guard !windows.isEmpty else {
+            switcherTrace?.notice("Refresh found no eligible windows; closing switcher")
             finishSwitcher(activating: nil)
             return
         }
@@ -396,8 +434,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateSwitchers(resetHover: resetHover)
     }
 
+    private func updateSidebarTracking() {
+        windowService.setTrackSidebar(settings.sidebarMode != .hidden || sidebars.values.contains { $0.isShortcutExpanded })
+    }
+
     private func dismissSidebar() {
         sidebars.values.filter { $0.isShortcutExpanded }.forEach { $0.setShortcutExpanded(false) }
+        updateSidebarTracking()
     }
 
     private func selectSwitcherWindow(id: String) {
@@ -405,7 +448,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
               let index = switchingResults.firstIndex(where: { $0.window.id == id }),
               index != selectedIndex else { return }
         selectedIndex = index
-        updateSwitchers()
+        updateSwitcherSelection()
+    }
+
+    private func updateSwitcherSelection(resetHover: Bool = false) {
+        for panel in switchers.values where panel.isVisible {
+            panel.selectRow(at: selectedIndex, resetHover: resetHover)
+        }
     }
 
     private func switcherTargetDisplayIDs() -> Set<CGDirectDisplayID> {
@@ -429,15 +478,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func updateSwitchers(resetHover: Bool = false) {
         let scope = switcherGroupScope()
         let targets = switcherTargetDisplayIDs()
+        if let switcherTrace, targets.isDisjoint(with: switchers.keys) {
+            switcherTrace.notice("No switcher panel for intended display: targets=\(targets.count) panels=\(self.switchers.count)")
+        }
         for (id, panel) in switchers {
             guard targets.contains(id) else { panel.hideSwitcher(); continue }
-            let isPresented = panel.isVisible
+            let isPresented = panel.isVisible && panel.isOnActiveSpace
             panel.update(results: switchingResults, selectedIndex: selectedIndex, resetHover: resetHover || !isPresented,
-                         groupBySpace: settings.showWindowsFromAllDesktops,
+                         groupBySpace: settings.showWindowsFromAllDesktops
+                             && settings.allDesktopsWindowOrder == .groupedByDesktop,
                          query: searchQuery, totalWindowCount: switchingWindowCount, language: settings.language,
                          searchFocused: isSearchSession, scope: scope)
-            if !isPresented { panel.present() }
+            if !isPresented {
+                tracePresentation("before order front", panel: panel, displayID: id)
+                panel.present()
+                tracePresentation("after order front", panel: panel, displayID: id)
+                if switcherTrace != nil {
+                    // AppKit may update occlusion after returning to the run loop.
+                    DispatchQueue.main.async { [weak self, weak panel] in
+                        guard let panel else { return }
+                        self?.tracePresentation("next main-queue turn", panel: panel, displayID: id)
+                    }
+                }
+            } else {
+                tracePresentation("skipped order front: already visible on active Space", panel: panel, displayID: id)
+            }
         }
+    }
+
+    private func tracePresentation(_ phase: String, panel: SwitcherPanel, displayID: CGDirectDisplayID) {
+        switcherTrace?.notice("""
+            \(phase, privacy: .public): display=\(displayID) panel=\(panel.windowNumber) visible=\(panel.isVisible) \
+            onActiveSpace=\(panel.isOnActiveSpace) unoccluded=\(panel.occlusionState.contains(.visible))
+            """)
     }
 
     private func showSwitchers() {
@@ -461,7 +534,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func finishSwitcher(activating id: String?) {
+        if currentAppOnly != nil {
+            switcherTrace?.notice("Closing switcher: activatingSelection=\(id != nil)")
+        }
         stopSearchDismissal()
+        windowService.cancelPresentationRefresh()
         isSearchSession = false
         shortcuts.resetState()
         switchers.values.forEach { $0.hideSwitcher() }
@@ -509,6 +586,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let window = NSWindow(contentViewController: controller)
             window.title = L10n.text("OpenContexts Settings", language: settings.language)
             window.styleMask = [.titled, .closable]
+            window.appearance = settings.appearance.nsAppearance
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.center()
