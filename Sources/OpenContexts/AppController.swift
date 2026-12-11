@@ -21,6 +21,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var sidebars: [CGDirectDisplayID: SidebarPanel] = [:]
     private var switchers: [CGDirectDisplayID: SwitcherPanel] = [:]
     private let switcherIconCache = SwitcherIconCache()
+    private let searchMemory = SearchMemory()
     private var cancellables: Set<AnyCancellable> = []
     private var settingsWindow: NSWindow?
     private var statusItem: NSStatusItem?
@@ -90,6 +91,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowService.$windows.sink { [weak self] windows in
             guard let self else { return }
             self.switcherIconCache.retainIcons(for: windows)
+            self.searchMemory.prune(liveWindowIDs: Set(windows.map(\.id)))
             if self.windowService.hasCompletedInitialScan && !self.didRestoreGroups {
                 self.didRestoreGroups = true
                 self.groupStore.reconcile(windows)
@@ -261,11 +263,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             windows.filter { switchingGroupIDs[$0.id] == groupID }
         } ?? windows
         switchingWindowCount = scopedWindows.count
-        switchingResults = WindowSwitcher.filter(
-            scopedWindows,
+        let groupedByDesktop = settings.showWindowsFromAllDesktops
+            && settings.allDesktopsWindowOrder == .groupedByDesktop
+        switchingResults = searchMemory.promote(
+            WindowSwitcher.filter(
+                scopedWindows,
+                query: searchQuery,
+                allSpaces: settings.showWindowsFromAllDesktops,
+                order: settings.allDesktopsWindowOrder
+            ),
             query: searchQuery,
-            allSpaces: settings.showWindowsFromAllDesktops,
-            order: settings.allDesktopsWindowOrder
+            windowOrder: scopedWindows.map(\.id),
+            withinSections: groupedByDesktop
         )
     }
 
@@ -536,6 +545,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func finishSwitcher(activating id: String?) {
         if currentAppOnly != nil {
             switcherTrace?.notice("Closing switcher: activatingSelection=\(id != nil)")
+        }
+        // Return, modifier release and clicks all commit here, so this is the one place picks are learned.
+        if let id, let picked = switchingResults.first(where: { $0.window.id == id })?.window {
+            searchMemory.record(query: searchQuery, window: picked)
         }
         stopSearchDismissal()
         windowService.cancelPresentationRefresh()

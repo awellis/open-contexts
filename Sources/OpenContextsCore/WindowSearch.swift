@@ -36,6 +36,17 @@ public enum WindowSearch {
         return Match(window: window, appRanges: appRanges, titleRanges: titleRanges, score: score)
     }
 
+    /// True when every query token matches the app name starting at a word, e.g. "ff" for Firefox or
+    /// "chr" for Google Chrome. Looser matches ("home" scattered through "Google Chrome") do not count.
+    public static func matchesAppName(_ appName: String, query: String) -> Bool {
+        let tokens = query.split(whereSeparator: \.isWhitespace)
+        return !tokens.isEmpty && tokens.allSatisfy { token in
+            guard let first = matchText(appName, token: String(token))?.ranges.first,
+                  let start = Range(first, in: appName)?.lowerBound else { return false }
+            return isWordStart(start, in: appName)
+        }
+    }
+
     private static func matchText(_ text: String, token: String) -> (score: Int, ranges: [NSRange])? {
         if let range = text.range(of: token, options: [.caseInsensitive, .diacriticInsensitive]) {
             let score = range == text.startIndex..<text.endIndex ? 1_000
