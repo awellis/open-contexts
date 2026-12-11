@@ -9,6 +9,8 @@ enum WindowSpaces {
 
     struct DiscoveryState: @unchecked Sendable {
         var cursor: UInt64 = 0
+        /// Highest token index that resolved to any window; the search wraps once it is far past this.
+        var lastWindowCursor: UInt64 = 0
         var unresolved: Set<CGWindowID> = []
         var windows: [CGWindowID: AXUIElement] = [:]
         var retry = DiscoveryRetry()
@@ -166,6 +168,8 @@ enum WindowSpaces {
         state.unresolved = remaining
         guard !remaining.isEmpty else { return targets.compactMap { state.windows[$0] } }
         while ProcessInfo.processInfo.systemUptime < deadline {
+            // Unfindable targets (tab bars, helper surfaces) would otherwise push the cursor past every real window forever.
+            if state.cursor > state.lastWindowCursor &+ 4096 { state.cursor = 0 }
             // shortcut: remote AX tokens use an undocumented 20-byte ABI; revisit if macOS changes it.
             var token = Data()
             for value in [UInt32(bitPattern: pid), 0, 0x636f636f] {
@@ -182,6 +186,7 @@ enum WindowSpaces {
             var id: CGWindowID = 0
             let idResult = api.windowID(element, &id)
             if idResult == .cannotComplete { break }
+            if idResult == .success, id != 0 { state.lastWindowCursor = max(state.lastWindowCursor, state.cursor) }
             guard idResult == .success, remaining.contains(id) else { state.cursor &+= 1; continue }
             var role: CFTypeRef?
             let roleResult = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)

@@ -96,8 +96,9 @@ final class WindowService: ObservableObject {
     private var spaceSnapshot: WindowSpaces.Snapshot?
     private var spaceRevision = 0
     private var wakeRescanTask: Task<Void, Never>?
-    /// While the displays sleep, Accessibility and the window server report no windows; scanning then would drop them all.
-    private var screensAsleep = false
+    /// While the displays sleep or the screen is locked, apps report no windows; scanning then would drop them all.
+    private var scansPaused = false
+    private var lockObservers: [NSObjectProtocol] = []
     private var lastBadgeScanAt = -Double.infinity
     private var badgeState = DockBadgeState()
     private let scanQueue = DispatchQueue(label: "OpenContexts.WindowScan", qos: .userInitiated)
@@ -126,12 +127,8 @@ final class WindowService: ObservableObject {
         let focusTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.timer != nil else { return }
-                // Self-heal if the screens-wake notification never arrives.
-                if self.screensAsleep, CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
-                    self.screensAsleep = false
-                    self.restampSpaces()
-                    self.refresh()
-                }
+                // Self-heal if a wake or unlock notification never arrives.
+                self.updateScanPause()
                 self.refreshBadges()
                 if !self.hasAccessibility {
                     if AXIsProcessTrusted() { self.refresh() }
@@ -163,6 +160,8 @@ final class WindowService: ObservableObject {
         foregroundObserver.stop()
         workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         workspaceObservers.removeAll()
+        lockObservers.forEach(DistributedNotificationCenter.default().removeObserver)
+        lockObservers.removeAll()
     }
 
     private var foregroundPID: pid_t? {
@@ -172,6 +171,15 @@ final class WindowService: ObservableObject {
     }
 
     private func observeWorkspace() {
+        let distributed = DistributedNotificationCenter.default()
+        lockObservers = ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"].map { name in
+            distributed.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.timer != nil else { return }
+                    if name == "com.apple.screenIsLocked" { self.pauseScans() } else { self.updateScanPause() }
+                }
+            }
+        }
         let center = NSWorkspace.shared.notificationCenter
         let names: [Notification.Name] = [NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
@@ -187,14 +195,9 @@ final class WindowService: ObservableObject {
                     guard let self, self.timer != nil else { return }
                     switch name {
                     case NSWorkspace.screensDidSleepNotification:
-                        self.screensAsleep = true
-                        self.wakeRescanTask?.cancel()
-                        self.wakeRescanTask = nil
+                        self.pauseScans()
                     case NSWorkspace.screensDidWakeNotification:
-                        self.screensAsleep = false
-                        self.restampSpaces()
-                        self.refresh()
-                        self.scheduleWakeRescan()
+                        self.updateScanPause()
                     case NSWorkspace.didActivateApplicationNotification:
                         self.foregroundObserver.watch(self.hasAccessibility ? self.foregroundPID : nil)
                         self.refreshFocus()
@@ -298,7 +301,7 @@ final class WindowService: ObservableObject {
 
     private func drainScans() {
         // Pending work stays queued until the displays wake.
-        guard !screensAsleep, !scanInFlight, fullScanPending || !pendingPIDs.isEmpty else { return }
+        guard !scansPaused, !scanInFlight, fullScanPending || !pendingPIDs.isEmpty else { return }
         let selectedPIDs = fullScanPending ? nil : pendingPIDs
         fullScanPending = false
         pendingPIDs.removeAll()
@@ -335,8 +338,8 @@ final class WindowService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if wasRunning && self.timer == nil { self.scanInFlight = false; return }
-                if self.screensAsleep {
-                    // The displays went to sleep mid-scan, so this result may be missing every window.
+                if self.scansPaused {
+                    // The displays slept or the screen locked mid-scan, so this result may be missing every window.
                     self.scanInFlight = false
                     self.fullScanPending = true
                     return
@@ -345,6 +348,12 @@ final class WindowService: ObservableObject {
                 let focusIsCurrent = self.foregroundPID == frontmostPID && self.focusRevision == focusRevision
                 let currentFocus = focusIsCurrent ? result.focusedID : self.externalFocusedID
                 var result = result
+                if selectedPIDs == nil, self.lostEveryWindow(result) {
+                    // A locked or waking session can report no windows at all; keep the list and look again shortly.
+                    self.scanInFlight = false
+                    self.scheduleWakeRescan()
+                    return
+                }
                 // The scan read desktops before a Space change; do not publish its stale current-desktop flags.
                 if self.spaceRevision != spaceRevision, let snapshot = WindowSpaces.query() {
                     result.windows = Self.restamp(result.windows, with: snapshot)
@@ -411,6 +420,43 @@ final class WindowService: ObservableObject {
         return false
     }
 
+    private func pauseScans() {
+        scansPaused = true
+        wakeRescanTask?.cancel()
+        wakeRescanTask = nil
+    }
+
+    /// Reads the real display and lock state, so a missed notification cannot leave scans paused.
+    private func updateScanPause() {
+        let unavailable = Self.sessionUnavailable()
+        if unavailable {
+            if !scansPaused { pauseScans() }
+        } else if scansPaused {
+            scansPaused = false
+            restampSpaces()
+            refresh()
+            scheduleWakeRescan()
+        }
+    }
+
+    nonisolated static func sessionUnavailable() -> Bool {
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return true }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+
+    /// True when a full scan kept none of three or more tracked windows that the window server still lists.
+    private func lostEveryWindow(_ result: ScanResult) -> Bool {
+        guard tracked.count >= 3 else { return false }
+        let kept = Set(result.windows.map(\.id))
+        guard !tracked.contains(where: { kept.contains($0.id) }) else { return false }
+        let live = result.spaceSnapshot?.liveWindowIDs ?? []
+        let stillListed = tracked.filter { $0.windowID.map(live.contains) == true }.count
+        guard stillListed * 2 >= tracked.count else { return false }
+        logger.notice("Ignoring scan that lost all \(self.tracked.count) windows while \(stillListed) are still listed")
+        return true
+    }
+
     /// Displays and desktops are still being rebuilt right after wake, so scan once more when they have settled.
     private func scheduleWakeRescan() {
         wakeRescanTask?.cancel()
@@ -426,7 +472,7 @@ final class WindowService: ObservableObject {
     /// Re-reads desktop membership from the window server only (no Accessibility calls), so it is safe on the main thread.
     private func restampSpaces() {
         spaceRevision &+= 1
-        guard !screensAsleep, hasAccessibility, let snapshot = WindowSpaces.query() else { return }
+        guard !scansPaused, hasAccessibility, let snapshot = WindowSpaces.query() else { return }
         spaceSnapshot = snapshot
         tracked = Self.restamp(tracked, with: snapshot)
         publishWindows()
