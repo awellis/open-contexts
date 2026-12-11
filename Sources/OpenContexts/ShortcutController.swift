@@ -92,6 +92,8 @@ enum SwitcherAction: Equatable {
 private struct ShortcutState {
     private(set) var isSwitching = false
     private(set) var isSearchSession = false
+    /// Opened with the current-app shortcut, so its key moves forward instead of backward.
+    private(set) var isCurrentAppSession = false
     private(set) var heldModifiers: CGEventFlags = []
     private(set) var searchQuery = ""
 
@@ -99,6 +101,7 @@ private struct ShortcutState {
         guard !isSwitching, allowed else { return nil }
         isSwitching = true
         isSearchSession = true
+        isCurrentAppSession = false
         heldModifiers = []
         searchQuery = ""
         return .beginSearch
@@ -109,6 +112,7 @@ private struct ShortcutState {
         guard !isSwitching, allowed else { return nil }
         isSwitching = true
         isSearchSession = false
+        isCurrentAppSession = currentAppOnly
         heldModifiers = modifiers
         searchQuery = ""
         return .begin(currentAppOnly: currentAppOnly, reverse: reverse)
@@ -135,6 +139,7 @@ private struct ShortcutState {
         guard isSwitching else { return nil }
         isSwitching = false
         isSearchSession = false
+        isCurrentAppSession = false
         heldModifiers = []
         searchQuery = ""
         return commit ? .commit : .cancel
@@ -341,6 +346,8 @@ final class ShortcutController: ObservableObject {
                            isRepeat: Bool = false) -> SwitcherAction? {
         let shifted = flags.contains(.maskShift)
         let modifiers = flags.intersection(KeyboardShortcut.modifierMask)
+        // The current-app key moves down in its own session and up inside the all-windows switcher, like macOS.
+        let currentAppStep = state.isCurrentAppSession != shifted ? 1 : -1
         if switcherGroupsEnabled, state.isSwitching, modifiers == state.heldModifiers, keyCode == 123 || keyCode == 124 {
             return isRepeat ? nil : .groupArrow(keyCode == 123 ? -1 : 1, shifted: shifted)
         }
@@ -364,7 +371,7 @@ final class ShortcutController: ObservableObject {
             }
             if state.searchQuery.isEmpty {
                 if currentAppShortcut.matches(keyCode: keyCode, flags: flags) {
-                    return state.step(shifted ? 1 : -1)
+                    return state.step(currentAppStep)
                 }
                 if allWindowsShortcut.matches(keyCode: keyCode, flags: flags) {
                     return state.step(shifted ? -1 : 1)
@@ -374,7 +381,7 @@ final class ShortcutController: ObservableObject {
             case 48:
                 return state.step(shifted ? -1 : 1)
             case 50:
-                return state.step(shifted ? 1 : -1)
+                return state.step(currentAppStep)
             case 126:
                 return state.step(-1)
             case 125:
@@ -472,6 +479,9 @@ final class ShortcutController: ObservableObject {
               controller.modifierAction(flags: .maskShift) == .commit,
               controller.keyAction(keyCode: 50, flags: .maskCommand)
                 == .begin(currentAppOnly: true, reverse: false),
+              controller.keyAction(keyCode: 50, flags: .maskCommand) == .step(1),
+              controller.keyAction(keyCode: 50, flags: [.maskCommand, .maskShift]) == .step(-1),
+              controller.keyAction(keyCode: 48, flags: .maskCommand) == .step(1),
               controller.keyAction(keyCode: 53, flags: .maskCommand) == .cancel else { return false }
 
         let custom = KeyboardShortcut(keyCode: 16, modifiers: [.maskControl, .maskAlternate], keyLabel: "Y")

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- In the current-app switcher opened with `Command + backtick`, pressing backtick again moves down the list and Shift + backtick moves up. Inside the `⌘Tab` switcher, backtick still moves up.
+
+### 变更
+
+- 用 `Command + 反引号` 打开当前应用切换器后，再按反引号向下移动，按 Shift + 反引号向上移动。在 `⌘Tab` 切换器中，反引号仍向上移动。
+
 ## [0.7.0] - 2026-11-22
 
 ### Added
