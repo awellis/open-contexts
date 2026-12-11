@@ -337,6 +337,15 @@ final class ShortcutController: ObservableObject {
         return state.finish(commit: true)
     }
 
+    /// Uses the typed letter so other keyboard layouts work; falls back to the ANSI N and P key positions.
+    private static func emacsStep(keyCode: UInt16, characters: String?) -> Int? {
+        switch characters?.lowercased() ?? (keyCode == 45 ? "n" : keyCode == 35 ? "p" : "") {
+        case "n": 1
+        case "p": -1
+        default: nil
+        }
+    }
+
     private static func searchCharacters(_ event: NSEvent) -> String? {
         event.characters(byApplyingModifiers: event.modifierFlags.intersection([.shift, .capsLock]))
     }
@@ -376,6 +385,10 @@ final class ShortcutController: ObservableObject {
                 if allWindowsShortcut.matches(keyCode: keyCode, flags: flags) {
                     return state.step(shifted ? -1 : 1)
                 }
+            }
+            // Emacs-style ⌃N / ⌃P, as in macOS text fields and menus.
+            if modifiers == .maskControl, let direction = Self.emacsStep(keyCode: keyCode, characters: characters) {
+                return state.step(direction)
             }
             switch keyCode {
             case 48:
@@ -679,6 +692,14 @@ final class ShortcutController: ObservableObject {
                   && controller.keyAction(keyCode: 48, flags: []) == .step(1)
                   && controller.keyAction(keyCode: 48, flags: .maskShift) == .step(-1),
                     "search navigation must move selection"),
+              check(controller.keyAction(keyCode: 45, flags: .maskControl, characters: "n") == .step(1)
+                  && controller.keyAction(keyCode: 35, flags: .maskControl, characters: "p") == .step(-1)
+                  && controller.keyAction(keyCode: 45, flags: [.maskControl, .maskShift], characters: "N") == .step(1)
+                  && controller.keyAction(keyCode: 45, flags: .maskControl, isRepeat: true) == .step(1)
+                  && controller.state.searchQuery == "wa", "Control-N and Control-P must move selection"),
+              check(controller.keyAction(keyCode: 45, flags: [], characters: "n") == .search("wan")
+                  && controller.keyAction(keyCode: 51, flags: []) == .search("wa"),
+                    "plain N must still type"),
               check(controller.keyAction(keyCode: 51, flags: []) == .search("w"),
                     "Backspace must delete one character"),
               check(controller.keyAction(keyCode: 49, flags: .maskAlternate, characters: " ", isRepeat: true) == nil

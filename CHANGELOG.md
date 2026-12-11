@@ -2,9 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Press `⌃N` and `⌃P` in the open switcher, including window search, to move the selection down and up, as in other macOS apps.
+
 ### Changed
 
 - In the current-app switcher opened with `Command + backtick`, pressing backtick again moves down the list and Shift + backtick moves up. Inside the `⌘Tab` switcher, backtick still moves up.
+
+### 新增
+
+- 在已打开的切换器（包括窗口搜索）中按 `⌃N` 和 `⌃P` 上下移动选择，与其他 macOS 应用一致。
 
 ### 变更
 
