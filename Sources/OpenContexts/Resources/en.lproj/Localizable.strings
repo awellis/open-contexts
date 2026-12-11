@@ -94,3 +94,6 @@
 "Toggle switcher groups" = "Toggle switcher groups";
 "Choose a key other than Shift or the window navigation keys." = "Choose a key other than Shift or the window navigation keys.";
 "No windows in this group" = "No windows in this group";
+"Menu bar" = "Menu bar";
+"Show menu bar icon" = "Show menu bar icon";
+"When the icon is hidden, open OpenContexts again to show Settings." = "When the icon is hidden, open OpenContexts again to show Settings.";

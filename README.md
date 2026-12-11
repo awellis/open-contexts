@@ -79,7 +79,7 @@ Requirements: macOS 13 or later. macOS 13 has not yet been verified on physical 
 
 Accessibility permission lets Open Contexts discover and switch windows and handle keyboard shortcuts. Without permission, or while the app is closed, Open Contexts does not take over `⌘Tab`. If permission stops working after an update, remove Open Contexts from the Accessibility list, then add it back and grant access again.
 
-You can open “Settings…” or select “Quit OpenContexts” from the menu bar icon at any time.
+You can open “Settings…” or select “Quit OpenContexts” from the menu bar icon at any time. To hide the icon, turn off “Show menu bar icon” in Settings; while it is hidden, open Open Contexts again from Finder or Spotlight to show Settings.
 
 After installing a version with update support, you can select “Check for Updates…” from the menu bar and install new versions in the app. The published v0.2.1 has no updater: install the first Sparkle-enabled version, v0.3.0, manually. Subsequent updates can be installed in the app.
 

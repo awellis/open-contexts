@@ -94,3 +94,6 @@
 "Toggle switcher groups" = "Alternar el modo de grupos del selector";
 "Choose a key other than Shift or the window navigation keys." = "Elige una tecla distinta de Mayús y de las teclas de navegación.";
 "No windows in this group" = "No hay ventanas en este grupo";
+"Menu bar" = "Barra de menús";
+"Show menu bar icon" = "Mostrar icono en la barra de menús";
+"When the icon is hidden, open OpenContexts again to show Settings." = "Si el icono está oculto, vuelve a abrir OpenContexts para ver los ajustes.";

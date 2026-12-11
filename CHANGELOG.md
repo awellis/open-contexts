@@ -6,6 +6,7 @@
 
 - Window search learns from your picks. After you pick a result for a query, the same query puts it first next time. A query that matches the app name, such as `ff` for Firefox, remembers the app across restarts; any other query remembers that window while it stays open.
 - Press `⌃N` and `⌃P` in the open switcher, including window search, to move the selection down and up, as in other macOS apps.
+- Hide the menu bar icon with “Show menu bar icon” in Settings. While it is hidden, opening Open Contexts again shows Settings.
 
 ### Changed
 
@@ -15,6 +16,7 @@
 
 - 窗口搜索会从你的选择中学习：为某个查询选过结果后，下次输入同一查询时该结果排在最前。匹配应用名的查询（如用 `ff` 找 Firefox）记住应用，重启后仍保留；其他查询记住该窗口，直到窗口关闭。
 - 在已打开的切换器（包括窗口搜索）中按 `⌃N` 和 `⌃P` 上下移动选择，与其他 macOS 应用一致。
+- 可在设置中关闭“在菜单栏显示图标”来隐藏菜单栏图标。图标隐藏时，再次打开 Open Contexts 会显示设置。
 
 ### 变更
 

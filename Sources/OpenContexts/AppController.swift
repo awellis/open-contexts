@@ -61,6 +61,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !windowService.hasAccessibility { showSettings() }
     }
 
+    /// Opening the app again (Finder, Spotlight, `open`) shows Settings. Without this, there is no way back
+    /// to Settings while the menu bar icon is hidden.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         stopSearchDismissal()
         shortcuts.stop()
@@ -570,6 +577,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func configureMenuBar() {
+        guard settings.showsMenuBarIcon else {
+            if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+            statusItem = nil
+            return
+        }
         let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let image = NSImage(systemSymbolName: "rectangle.stack", accessibilityDescription: "OpenContexts")
         image?.size = NSSize(width: 18, height: 18)

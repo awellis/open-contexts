@@ -118,6 +118,7 @@ final class AppSettings: ObservableObject {
     @Published private(set) var showWindowsFromAllDesktops: Bool
     @Published private(set) var allDesktopsWindowOrder: AllDesktopsWindowOrder
     @Published private(set) var switcherDisplayMode: SwitcherDisplayMode
+    @Published private(set) var showsMenuBarIcon: Bool
 
     private let defaults: UserDefaults
 
@@ -145,6 +146,7 @@ final class AppSettings: ObservableObject {
             rawValue: defaults.string(forKey: "allDesktopsWindowOrder") ?? ""
         ) ?? .recent
         switcherDisplayMode = SwitcherDisplayMode(rawValue: defaults.string(forKey: "switcherDisplayMode") ?? "") ?? .allDisplays
+        showsMenuBarIcon = defaults.object(forKey: "showsMenuBarIcon") as? Bool ?? true
         func loadShortcut(_ key: String, fallback: KeyboardShortcut) -> KeyboardShortcut {
             guard let data = defaults.data(forKey: key),
                   let shortcut = try? JSONDecoder().decode(KeyboardShortcut.self, from: data),
@@ -224,6 +226,11 @@ final class AppSettings: ObservableObject {
         guard width.isFinite else { return }
         sidebarWidth = min(max(width, Self.sidebarWidthRange.lowerBound), Self.sidebarWidthRange.upperBound)
         defaults.set(sidebarWidth, forKey: "sidebarWidth")
+    }
+
+    func setShowsMenuBarIcon(_ show: Bool) {
+        showsMenuBarIcon = show
+        defaults.set(show, forKey: "showsMenuBarIcon")
     }
 
     func setShowCreateGroup(_ show: Bool) {
@@ -329,7 +336,13 @@ final class AppSettings: ObservableObject {
         guard let defaults = UserDefaults(suiteName: suite) else { return false }
         defer { defaults.removePersistentDomain(forName: suite) }
         let initial = AppSettings(defaults: defaults)
-        guard initial.switcherDisplayMode == .allDisplays else { return false }
+        guard initial.switcherDisplayMode == .allDisplays, initial.showsMenuBarIcon else { return false }
+        initial.setShowsMenuBarIcon(false)
+        guard !initial.showsMenuBarIcon, !AppSettings(defaults: defaults).showsMenuBarIcon else { return false }
+        initial.setShowsMenuBarIcon(true)
+        guard AppSettings(defaults: defaults).showsMenuBarIcon else { return false }
+        defaults.set("invalid", forKey: "showsMenuBarIcon")
+        guard AppSettings(defaults: defaults).showsMenuBarIcon else { return false }
         for mode in SwitcherDisplayMode.allCases {
             initial.setSwitcherDisplayMode(mode)
             guard initial.switcherDisplayMode == mode,
@@ -686,6 +699,16 @@ struct SettingsView: View {
                 }
                 .labelsHidden()
                 .frame(width: 200)
+            }
+            settingsRow("Menu bar") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(L10n.text("Show menu bar icon", language: language), isOn: Binding(
+                        get: { settings.showsMenuBarIcon }, set: settings.setShowsMenuBarIcon
+                    ))
+                    .toggleStyle(.checkbox)
+                    Text(L10n.text("When the icon is hidden, open OpenContexts again to show Settings.", language: language))
+                        .foregroundStyle(.secondary)
+                }
             }
             settingsRow("Accessibility") {
                 HStack {
